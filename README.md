@@ -34,3 +34,7 @@ build/podview.exe
 ```
 blood test
 ```
+
+## License
+
+[MIT](LICENSE)
