@@ -1,0 +1,122 @@
+namespace podview.view
+
+priv fn sample(n: u64) -> State {
+    let s = State {}
+    let pods: Vec<podview.kube.Pod> = []
+    for i in 0..n { pods.push(podview.kube.Pod { ns: "shop", name: "web-${i}", ready: "1/1", status: "Running", restarts: "0", age: "1d" }) }
+    receive(mut s, .Pods { context: "c1", pods })
+    s
+}
+
+priv fn send(mut s: State, move msg: Msg) {
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, move msg, mut cmds)
+}
+
+test "clicking a pod opens its logs from the listed cluster" {
+    let s = sample(3)
+    let w = ui.Scene.open<Msg>(256, 1280.0, 760.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let row = ui.key("root").child("pods").child("shop/web-1")
+    w.input_with(mut s, .Activate { id: row }, draw, { mut s, move m, move c => on(mut s, move m, mut c); move c })
+    assert s.open == .Some(podview.kube.Target { context: "c1", ns: "shop", name: "web-1" })
+    assert s.pending
+    assert s.gen == 1
+}
+
+test "a big cluster and a long log both draw only what fits" {
+    let s = sample(5000)
+    s.open = .Some(podview.kube.Target { context: "c1", ns: "shop", name: "web-1" })
+    receive(mut s, .Log { gen: 0, lines: Vec.filled(15000, "a line") })
+    let w = ui.Scene.open<Msg>(4096, 1280.0, 760.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(ui.key("root").child("pods").child("shop/web-0")) is .Some(_)
+    assert w.rect_of(ui.key("root").child("pods").child("shop/web-4000")) is .None
+}
+
+test "lines from a pod already left are ignored" {
+    let s = sample(2)
+    send(mut s, .Open { ns: "shop", name: "web-0" })
+    send(mut s, .Open { ns: "shop", name: "web-1" })
+    receive(mut s, .Log { gen: 1, lines: ["old"] })
+    receive(mut s, .LogEnded { gen: 1, note: "old" })
+    assert s.log.len() == 0
+    assert s.note.is_empty()
+    receive(mut s, .Log { gen: 2, lines: ["new"] })
+    assert s.log.len() == 1
+}
+
+test "scrolling up stops following and reaching the end resumes" {
+    let s = sample(1)
+    receive(mut s, .Log { gen: 0, lines: Vec.filled(100, "x") })
+    send(mut s, .ScrollLog { rows: -5, page: 20 })
+    assert !s.tail
+    assert s.log_top == 75
+    receive(mut s, .Log { gen: 0, lines: ["y"] })
+    assert s.log_top == 75
+    send(mut s, .ScrollLog { rows: 50, page: 20 })
+    assert s.tail
+}
+
+test "old lines are dropped and a scrolled view keeps its place" {
+    let s = sample(1)
+    receive(mut s, .Log { gen: 0, lines: Vec.filled(MAX_LOG, "x") })
+    send(mut s, .ScrollLog { rows: -100, page: 20 })
+    let top = s.log_top
+    receive(mut s, .Log { gen: 0, lines: Vec.filled(10, "y") })
+    assert s.log.len() == MAX_LOG
+    assert s.log_top == top - 10
+}
+
+test "a failed refresh keeps the last pods and a good one clears the error" {
+    let s = sample(2)
+    receive(mut s, .PodsFailed { text: "down" })
+    assert s.pods.len() == 2
+    assert s.error == "down"
+    receive(mut s, .Pods { context: "c1", pods: [] })
+    assert s.error.is_empty()
+}
+
+test "scrolling stays inside the list" {
+    assert scrolled(0, -3, 10, 100) == 0
+    assert scrolled(85, 20, 10, 100) == 90
+    assert scrolled(5, 1, 10, 3) == 0
+}
+
+priv fn wheel(mut s: State, x: f32, y: f32, dy: f32) {
+    let w = ui.Scene.open<Msg>(4096, 1280.0, 760.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Wheel { x, y, dy }, draw, { mut s, move m, move c => on(mut s, move m, mut c); move c })
+}
+
+test "the wheel scrolls the pods under the pointer" {
+    let s = sample(200)
+    wheel(mut s, 200.0, 400.0, 84.0)
+    assert s.pod_top == 3
+}
+
+test "the wheel scrolls the log under the pointer" {
+    let s = sample(1)
+    s.open = .Some(podview.kube.Target { context: "c1", ns: "shop", name: "web-0" })
+    receive(mut s, .Log { gen: 0, lines: Vec.filled(500, "x") })
+    wheel(mut s, 1000.0, 400.0, -54.0)
+    assert !s.tail
+}
+
+test "the log's status line follows the pod and the connection" {
+    let s = sample(1)
+    send(mut s, .Open { ns: "shop", name: "web-0" })
+    assert log_note(s) == "Waiting for output..."
+    s.pods[0].status = "ImagePullBackOff"
+    assert log_note(s) == "Waiting for output. Pod status: ImagePullBackOff"
+    receive(mut s, .Log { gen: 1, lines: ["x"] })
+    assert log_note(s) == "Live"
+    receive(mut s, .PodsFailed { text: "down" })
+    assert log_note(s) == "Can't refresh the pods, so this log may be behind."
+    receive(mut s, .LogEnded { gen: 1, note: "Log ended." })
+    receive(mut s, .Pods { context: "c1", pods: [] })
+    assert log_note(s) == "This pod no longer exists."
+}

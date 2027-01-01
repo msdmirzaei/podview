@@ -1,0 +1,122 @@
+/// What Podview asks `kubectl` for, and how it reads the answers. No I/O happens here.
+namespace podview.kube
+
+/// One row of `kubectl get pods -A`.
+@derive(Eq, Show)
+pub struct Pod { ns: str, name: str, ready: str, status: str, restarts: str, age: str }
+
+/// The pod whose logs to follow. `context` pins the cluster the pod was listed from.
+@derive(Eq)
+pub struct Target { context: str, ns: str, name: str }
+
+pub enum Health { Good, Waiting, Bad }
+
+/// The longest log line kept, in bytes. Longer ones are cut so one line can't stall the window.
+pub const MAX_LINE: u64 = 2000
+
+/// Reads the table printed by `kubectl get pods -A --no-headers`. RESTARTS may hold spaces, as in
+/// `3 (5m ago)`; only the first number is kept. AGE is the last column. Lines that don't fit are skipped.
+pub fn parse_pods(table: str) -> Vec<Pod> {
+    let pods: Vec<Pod> = []
+    for line in table.lines() {
+        let cols: Vec<str> = []
+        for word in line.split(" ") {
+            let w = word.trim()
+            if !w.is_empty() { cols.push(w) }
+        }
+        let n = cols.len()
+        if n < 6 { continue }
+        pods.push(Pod {
+            ns: cols[0].clone()
+            name: cols[1].clone()
+            ready: cols[2].clone()
+            status: cols[3].clone()
+            restarts: cols[4].clone()
+            age: cols[n - 1].clone()
+        })
+    }
+    pods
+}
+
+/// How worrying a pod is. `Running` with containers not ready still counts as waiting.
+pub fn health(p: Pod) -> Health {
+    if p.status == "Completed" || p.status == "Succeeded" { return .Good }
+    if p.status == "Running" {
+        let parts = p.ready.split("/")
+        return if parts.len() == 2 && parts[0] == parts[1] { .Good } else { .Waiting }
+    }
+    if p.status == "Pending" || p.status == "ContainerCreating" || p.status == "PodInitializing" || p.status == "Terminating" {
+        return .Waiting
+    }
+    if p.status.starts_with("Init:") && !p.status.contains("Err") && !p.status.contains("BackOff") { return .Waiting }
+    .Bad
+}
+
+pub fn context_args() -> Vec<str> { ["config", "current-context"] }
+
+pub fn pods_args(context: str) -> Vec<str> {
+    ["get", "pods", "--all-namespaces", "--no-headers", "--request-timeout=10s", "--context=${context}"]
+}
+
+/// Follows every container in the pod. `--prefix` names the container each line came from.
+pub fn logs_args(t: Target) -> Vec<str> {
+    [
+        "logs", "--follow", "--tail=500", "--all-containers=true", "--prefix=true"
+        "--max-log-requests=50", "--context=${t.context}", "--namespace=${t.ns}", "pod/${t.name}"
+    ]
+}
+
+/// Splits raw log bytes into lines, holding back an unfinished last line until the rest arrives.
+pub struct Lines { rest: Vec<u8> = [] }
+
+/// Adds `chunk` and returns the lines it completed.
+pub fn Lines.feed(mut l: Lines, chunk: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in chunk {
+        if b == '\n' { out.push(l.take()) } else { l.rest.push(b) }
+    }
+    out
+}
+
+/// Returns the held-back text, if any, once no more is coming.
+pub fn Lines.finish(mut l: Lines) -> Option<str> {
+    if l.rest.is_empty() { .None } else { .Some(l.take()) }
+}
+
+priv fn Lines.take(mut l: Lines) -> str {
+    let raw = std.mem.replace(mut l.rest, [])
+    if raw.len() > MAX_LINE { raw.truncate(MAX_LINE) }
+    let plain = std.bytes.Bytes.new()
+    let pending = ansi.Pending.None
+    ansi.strip_into(raw, mut pending, .All, mut plain)
+    clean(std.sys.decode_utf8_lossy(plain.into_vec()))
+}
+
+/// Drops leftover control characters and turns tabs into spaces, so a log can't disturb the layout.
+priv fn clean(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(s) {
+        if b == '\t' { out.push_str("    ") } else if b >= 32 && b != 127 { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+/// Trims `--prefix`'s `[pod/NAME/CONTAINER] ` down to `CONTAINER | `.
+pub fn short_prefix(line: str, pod: str) -> str {
+    let head = "[pod/${pod}/"
+    if !line.starts_with(head) { return line.clone() }
+    let end = line.find("] ") catch { _ => return line.clone() }
+    if end < head.len() { return line.clone() }
+    let container = line[head.len()..end].clone()
+    let text = line[end + 2..line.len()].clone()
+    "${container} | ${text}"
+}
+
+/// The last non-empty line of `kubectl`'s stderr, which is the one that says what went wrong.
+pub fn reason(stderr: str) -> str {
+    let last = ""
+    for line in stderr.lines() {
+        if !line.trim().is_empty() { last = line.trim() }
+    }
+    if last.is_empty() { "kubectl failed without saying why" } else { last }
+}

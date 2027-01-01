@@ -1,0 +1,56 @@
+/// Podview's entry point: starts the `kubectl` threads and runs the window.
+namespace podview
+
+/// How long the window sleeps before looking for news from the threads.
+const WAIT_MS: u64 = 50
+const EVENTS: u64 = 256
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.Threads.Live, ui.WindowHost } {
+        let program = std.sys.Env.var("PODVIEW_KUBECTL") ?? "kubectl"
+        let events = std.sync.Channel.new<podview.worker.Event>(EVENTS)
+        let pod_ctl_in = std.sync.Channel.new<()>(1)
+        let log_ctl_in = std.sync.Channel.new<podview.worker.Follow>(16)
+        let pod_ctl = pod_ctl_in.sink()
+        let log_ctl = log_ctl_in.sink()
+        let pods = podview.worker.start_pods(program.clone(), move pod_ctl_in, events.sink())
+        let logs = podview.worker.start_logs(program, move log_ctl_in, events.sink())
+
+        let state = podview.view.State {}
+        let r = ui.app.Runner.open<ui.app.Main, podview.view.Msg>()
+        r.set_idle_wait_ms(WAIT_MS)
+        while r.next(
+            mut state,
+            { _s, mut sh => sh.window(ui.app.MAIN, "Podview", 1280.0, 760.0) },
+            { _id, s, mut v => podview.view.draw(s, mut v) },
+            podview.view.on,
+        ) {
+            let news = false
+            // At most one channel's worth per turn, so a very chatty pod can't starve the window.
+            for _ in 0..EVENTS {
+                let .Ok(e) = events.try_recv() else { break }
+                podview.view.receive(mut state, move e)
+                news = true
+            }
+            if news { r.invalidate_all() }
+            if state.pending {
+                state.pending = false
+                if state.open is .Some(target) {
+                    let _ = log_ctl.send(podview.worker.Follow { gen: state.gen, target: target.clone() })
+                }
+            }
+        }
+        r.close()
+
+        // Closing the channels stops both threads, even one blocked sending us an event.
+        pod_ctl.close()
+        log_ctl.close()
+        events.close()
+        if move pods is .Some(t) { std.sys.Thread.join(move t) }
+        if move logs is .Some(t) { std.sys.Thread.join(move t) }
+        pod_ctl.release()
+        log_ctl.release()
+        events.release()
+    }
+    0
+}

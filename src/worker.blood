@@ -1,0 +1,176 @@
+/// The two background threads that run `kubectl`, so a slow cluster never freezes the window.
+/// Each stops, taking its `kubectl` with it, when its control channel is closed.
+namespace podview.worker
+
+pub enum Event {
+    Pods { context: str, pods: Vec<podview.kube.Pod> }
+    PodsFailed { text: str }
+    Log { gen: u64, lines: Vec<str> }
+    LogEnded { gen: u64, note: str }
+}
+
+/// Follow this pod from now on, in place of the last one. `gen` comes back on every event, so the
+/// window can ignore lines still arriving from a pod it has left.
+pub struct Follow { gen: u64, target: podview.kube.Target }
+
+priv linear struct PodJob { program: str, ctl: std.sync.Channel<()>, out: std.sync.Sink<Event> }
+priv linear struct LogJob { program: str, ctl: std.sync.Channel<Follow>, out: std.sync.Sink<Event> }
+
+const POLL_NS: u64 = 100_000_000
+const REFRESH_NS: u64 = 2_000_000_000
+const RUN_LIMIT_NS: u64 = 30_000_000_000
+
+priv fn kubectl(program: str, args: Vec<str>) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, ..std.sys.SpawnOptions.piped() })?
+}
+
+priv fn explain(program: str, e: std.sys.IoError) -> str {
+    match e.kind {
+        .NotFound => "Can't find '${program}'. Install kubectl or add it to your PATH."
+        .TimedOut => "kubectl took too long to answer."
+        _ => "Couldn't run '${program}'."
+    }
+}
+
+enum Ran { Done { text: str }, Failed { text: str }, Stopped }
+
+/// Runs one short command, giving up when `ctl` closes or after `RUN_LIMIT_NS`.
+priv fn run(program: str, args: Vec<str>, ctl: std.sync.Channel<()>) -> Ran needs { std.sys.Process } {
+    let child = kubectl(program, args) catch { e => return .Failed { text: explain(program, e) } }
+    let out = std.bytes.Bytes.new()
+    let waited: u64 = 0
+    while true {
+        if ctl.is_closed() { child.abort(); return .Stopped }
+        let n = child.read_stdout_within(mut out, POLL_NS) catch {
+            e => {
+                if e.kind is .TimedOut && waited < RUN_LIMIT_NS { waited += POLL_NS; continue }
+                child.abort()
+                return .Failed { text: explain(program, e) }
+            }
+        }
+        if n == 0 { break }
+    }
+    let end = child.close() catch { e => return .Failed { text: explain(program, e) } }
+    if succeeded(end) {
+        .Done { text: std.sys.decode_utf8_lossy(out.into_vec()) }
+    } else {
+        .Failed { text: podview.kube.reason(end.stderr) }
+    }
+}
+
+const NO_THREAD: str = "Couldn't start a background thread. Try closing other programs."
+
+/// Starts `pod_loop` on its own thread, or tells the window it couldn't.
+pub fn start_pods(move program: str, move ctl: std.sync.Channel<()>, move out: std.sync.Sink<Event>) -> Option<std.sys.Thread<()>> needs { std.sys.Threads, std.sys.Process } {
+    let job = PodJob { program, ctl: move ctl, out: move out }
+    match move std.sys.Thread.spawn(move job, std.sys.Thread.Options {}, { move j => pod_loop(move j) }) {
+        .Ok(t) => .Some(move t)
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error: _ } = move e
+            let PodJob { program: _, ctl, out } = move arg
+            let _ = out.send(.PodsFailed { text: NO_THREAD })
+            out.release()
+            ctl.release()
+            .None
+        }
+    }
+}
+
+/// Starts `log_loop` on its own thread, or tells the window it couldn't.
+pub fn start_logs(move program: str, move ctl: std.sync.Channel<Follow>, move out: std.sync.Sink<Event>) -> Option<std.sys.Thread<()>> needs { std.sys.Threads, std.sys.Process } {
+    let job = LogJob { program, ctl: move ctl, out: move out }
+    match move std.sys.Thread.spawn(move job, std.sys.Thread.Options {}, { move j => log_loop(move j) }) {
+        .Ok(t) => .Some(move t)
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error: _ } = move e
+            let LogJob { program: _, ctl, out } = move arg
+            let _ = out.send(.PodsFailed { text: NO_THREAD })
+            out.release()
+            ctl.release()
+            .None
+        }
+    }
+}
+
+/// Lists pods every two seconds. The context is read each time, so switching it elsewhere shows.
+priv fn pod_loop(move j: PodJob) needs { std.sys.Process } {
+    let PodJob { program, ctl, out } = move j
+    while true {
+        let event = match run(program, podview.kube.context_args(), ctl) {
+            .Stopped => break
+            .Failed { text } => Event.PodsFailed { text }
+            .Done { text } => {
+                let context = text.trim()
+                match run(program, podview.kube.pods_args(context), ctl) {
+                    .Stopped => break
+                    .Failed { text } => Event.PodsFailed { text }
+                    .Done { text } => Event.Pods { context, pods: podview.kube.parse_pods(text) }
+                }
+            }
+        }
+        if out.send(move event) is .Err(_) { break }
+        if ctl.recv_timeout(REFRESH_NS) is .Err(.Closed) { break }
+    }
+    out.release()
+    ctl.release()
+}
+
+/// Waits for a pod to follow, then streams it until another is chosen or the log ends.
+priv fn log_loop(move j: LogJob) needs { std.sys.Process } {
+    let LogJob { program, ctl, out } = move j
+    let next: Option<Follow> = .None
+    while true {
+        let job = match std.mem.take(mut next) {
+            .Some(f) => f
+            .None => ctl.recv() catch { _ => break }
+        }
+        next = follow(program, job, ctl, out)
+        if ctl.is_closed() { break }
+    }
+    out.release()
+    ctl.release()
+}
+
+priv fn follow(program: str, job: Follow, ctl: std.sync.Channel<Follow>, out: std.sync.Sink<Event>) -> Option<Follow> needs { std.sys.Process } {
+    let gen = job.gen
+    let child = kubectl(program, podview.kube.logs_args(job.target)) catch {
+        e => {
+            let _ = out.send(.LogEnded { gen, note: explain(program, e) })
+            return .None
+        }
+    }
+    let lines = podview.kube.Lines {}
+    let chunk = std.bytes.Bytes.new()
+    while true {
+        match move ctl.try_recv() {
+            .Ok(f) => { child.abort(); return .Some(f.clone()) }
+            .Err(.Closed) => { child.abort(); return .None }
+            .Err(.Empty) => {}
+        }
+        chunk.clear()
+        let n = child.read_stdout_within(mut chunk, POLL_NS) catch {
+            e => {
+                if e.kind is .TimedOut { continue }
+                child.abort()
+                let _ = out.send(.LogEnded { gen, note: explain(program, e) })
+                return .None
+            }
+        }
+        if n == 0 { break }
+        let got = lines.feed(chunk)
+        if !got.is_empty() { let _ = out.send(.Log { gen, lines: short(got, job.target.name) }) }
+    }
+    if lines.finish() is .Some(last) { let _ = out.send(.Log { gen, lines: short([last], job.target.name) }) }
+    let note = match try child.close() {
+        .Ok(end) => if succeeded(end) { "Log ended. Click the pod to reconnect." } else { podview.kube.reason(end.stderr) }
+        .Err(e) => explain(program, e)
+    }
+    let _ = out.send(.LogEnded { gen, note })
+    .None
+}
+
+priv fn short(lines: Vec<str>, pod: str) -> Vec<str> { lines.map { l => podview.kube.short_prefix(l, pod) } }
+
+priv fn succeeded(end: std.sys.Output) -> bool { end.status is .Code { code: 0 } }

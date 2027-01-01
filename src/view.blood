@@ -1,0 +1,220 @@
+/// The window's state, how messages change it, and how it is drawn.
+namespace podview.view
+
+pub enum Msg {
+    Open { ns: str, name: str }
+    ScrollPods { rows: i64, page: u64 }
+    ScrollLog { rows: i64, page: u64 }
+    Follow
+}
+
+pub struct State {
+    context: str = ""
+    pods: Vec<podview.kube.Pod> = []
+    loaded: bool = false
+    error: str = ""
+    pod_top: u64 = 0
+    open: Option<podview.kube.Target> = .None
+    /// Counts opened pods. Log events with an older number are from a pod no longer shown.
+    gen: u64 = 0
+    /// Set when `open` changed and the log thread hasn't been told yet.
+    pending: bool = false
+    log: std.VecDeque<str> = std.VecDeque.new()
+    log_top: u64 = 0
+    tail: bool = true
+    note: str = ""
+}
+
+/// Lines kept for the open pod. Older ones are dropped.
+pub const MAX_LOG: u64 = 20000
+
+const ROW: f32 = 28.0
+const LINE: f32 = 18.0
+/// Height above the rows in both panes: title bar plus column header or note bar.
+const HEAD: f32 = 84.0
+
+/// Moves `top` by `rows`, keeping a full page on screen where there is one.
+pub fn scrolled(top: u64, rows: i64, page: u64, len: u64) -> u64 {
+    let most = len.saturating_sub(page)
+    if rows < 0 { std.num.min(top.saturating_sub((0 - rows).to_u64()), most) } else { std.num.min(top + rows.to_u64(), most) }
+}
+
+pub fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Open { ns, name } => {
+            s.open = .Some(podview.kube.Target { context: s.context.clone(), ns, name })
+            s.gen += 1
+            s.pending = true
+            s.log.clear()
+            s.log_top = 0
+            s.tail = true
+            s.note = ""
+        }
+        .ScrollPods { rows, page } => s.pod_top = scrolled(s.pod_top, rows, page, s.pods.len())
+        .ScrollLog { rows, page } => {
+            let len = s.log.len()
+            let from = if s.tail { len.saturating_sub(page) } else { s.log_top }
+            s.log_top = scrolled(from, rows, page, len)
+            s.tail = s.log_top + page >= len
+        }
+        .Follow => s.tail = true
+    }
+}
+
+/// Takes in what a background thread found.
+pub fn receive(mut s: State, move event: podview.worker.Event) {
+    match move event {
+        .Pods { context, pods } => {
+            s.context = context
+            s.pods = pods
+            s.loaded = true
+            s.error = ""
+        }
+        .PodsFailed { text } => s.error = text
+        .Log { gen, lines } => {
+            if gen != s.gen { return }
+            for line in move lines { s.log.push_back(line) }
+            while s.log.len() > MAX_LOG {
+                let _ = s.log.pop_front()
+                s.log_top = s.log_top.saturating_sub(1)
+            }
+        }
+        .LogEnded { gen, note } => if gen == s.gen { s.note = note }
+    }
+}
+
+struct Look { good: ui.StyleId, waiting: ui.StyleId, bad: ui.StyleId, text: ui.StyleId, muted: ui.StyleId, clip: ui.StyleId, title: ui.StyleId }
+
+priv fn ink(c: ui.Color, size: f32) -> ui.Style { ui.Style { color: .Some(c), font: ui.Font.sized(size, ui.FACE_REGULAR) } }
+
+/// One line of text in a fixed-width cell. Text that doesn't fit is cut off, never wrapped.
+priv fn cell(mut v: ui.View<Msg>, key: str, text: str, w: ui.Sizing, clip: ui.StyleId, style: ui.StyleId) {
+    v.row(key, ui.Box { w, h: .Fixed { pt: LINE }, style: clip }) { mut v =>
+        v.text_box("t", text, .Fixed { pt: 6000.0 }, .Fixed { pt: LINE }, style)
+    }
+}
+
+/// Whole rows to move for a wheel step, at least one.
+priv fn wheel_rows(dy: f32, row: f32) -> i64 {
+    let n = (dy / row).to_i64()
+    if n != 0 { n } else if dy > 0.0 { 1 } else if dy < 0.0 { -1 } else { 0 }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let look = Look {
+        good: v.style(ink(ui.Color.srgb(92, 200, 130, 1.0), 13.0))
+        waiting: v.style(ink(ui.Color.srgb(235, 185, 80, 1.0), 13.0))
+        bad: v.style(ink(ui.Color.srgb(240, 100, 100, 1.0), 13.0))
+        text: v.style(ink(t.text, 13.0))
+        muted: v.style(ink(t.muted, 13.0))
+        clip: v.style(ui.Style { clip_children: true })
+        title: v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) })
+    }
+    let root = v.style(ui.Style { bg: .Some(t.bg) })
+    let height = v.height()
+    v.row("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        pods_pane(s, height, look, t, mut v)
+        v.rect("split", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(t.border) }) })
+        log_pane(s, height, look, t, mut v)
+    }
+}
+
+priv fn pods_pane(s: State, height: f32, look: Look, t: ui.Theme, mut v: ui.View<Msg>) {
+    let page = std.num.max((height - HEAD) / ROW, 1.0).to_u64()
+    let pane = v.style(ui.Style { clip_children: true })
+    v.col("pods", ui.Box { w: .Fixed { pt: 700.0 }, h: .Fill, style: pane }) { mut v =>
+        v.row("bar", ui.Box { h: .Fixed { pt: 52.0 }, align: .Center, gap: 10.0, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            v.text("title", "Pods", look.title)
+            v.text("count", if s.loaded { "${s.pods.len()}" } else { "" }, look.muted)
+            v.space()
+            v.text("context", s.context, look.muted)
+        }
+        v.row("head", ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            if !s.error.is_empty() {
+                cell(mut v, "error", s.error, .Fill, look.clip, look.bad)
+            } else {
+                pod_cells("NAME", "NAMESPACE", "READY", "STATUS", "RST", "AGE", look.muted, look.muted, look, mut v)
+            }
+        }
+        if s.pods.is_empty() {
+            let hint = if s.loaded { "No pods in this cluster." } else if s.error.is_empty() { "Asking kubectl for pods..." } else { "" }
+            v.row("empty", ui.Box { pad: ui.Insets.xy(16.0, 8.0) }) { mut v => v.text("t", hint, look.muted) }
+        }
+        let top = scrolled(s.pod_top, 0, page, s.pods.len())
+        let hover = ui.Color.over_srgb(t.bg, t.text, 0.05)
+        let picked = ui.Color.over_srgb(t.bg, t.accent, 0.22)
+        for i in top..std.num.min(top + page, s.pods.len()) {
+            let p = s.pods[i]
+            let is_open = if s.open is .Some(o) { o.ns == p.ns && o.name == p.name && o.context == s.context } else { false }
+            let bg = if is_open { ui.Style { bg: .Some(picked) } } else { ui.Style { hover_bg: .Some(hover) } }
+            let state = match podview.kube.health(p) { .Good => look.good, .Waiting => look.waiting, .Bad => look.bad }
+            let row = ui.Box { h: .Fixed { pt: ROW }, align: .Center, gap: 8.0, pad: ui.Insets.xy(16.0, 0.0), style: v.style(bg) }
+            v.row("${p.ns}/${p.name}", row) { mut v =>
+                v.on_click(.Open { ns: p.ns.clone(), name: p.name.clone() })
+                pod_cells(p.name, p.ns, p.ready, p.status, p.restarts, p.age, look.text, state, look, mut v)
+            }
+        }
+    }
+    // Attaches to the pane just closed.
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move e =>
+        if e.kind is .Wheel { dy, .. } { .Send(.ScrollPods { rows: wheel_rows(dy, ROW), page }) } else { .Pass }
+    }
+}
+
+priv fn pod_cells(name: str, ns: str, ready: str, status: str, restarts: str, age: str, main: ui.StyleId, state: ui.StyleId, look: Look, mut v: ui.View<Msg>) {
+    cell(mut v, "name", name, .Fill, look.clip, main)
+    cell(mut v, "ns", ns, .Fixed { pt: 100.0 }, look.clip, look.muted)
+    cell(mut v, "ready", ready, .Fixed { pt: 48.0 }, look.clip, look.muted)
+    cell(mut v, "status", status, .Fixed { pt: 130.0 }, look.clip, state)
+    cell(mut v, "restarts", restarts, .Fixed { pt: 30.0 }, look.clip, look.muted)
+    cell(mut v, "age", age, .Fixed { pt: 52.0 }, look.clip, look.muted)
+}
+
+/// What the line above the log says about the open pod.
+pub fn log_note(s: State) -> str {
+    let .Some(o) = s.open else { return "Click a pod to follow its logs." }
+    if !s.error.is_empty() { return "Can't refresh the pods, so this log may be behind." }
+    let status = ""
+    if o.context == s.context {
+        for p in s.pods { if p.ns == o.ns && p.name == o.name { status = p.status.clone() } }
+        if status.is_empty() { return "This pod no longer exists." }
+    }
+    if !s.note.is_empty() { return s.note.clone() }
+    if !s.log.is_empty() { return if s.tail { "Live" } else { "Live, scrolled back" } }
+    if status.is_empty() || status == "Running" { "Waiting for output..." } else { "Waiting for output. Pod status: ${status}" }
+}
+
+priv fn log_pane(s: State, height: f32, look: Look, t: ui.Theme, mut v: ui.View<Msg>) {
+    let page = std.num.max((height - HEAD) / LINE, 1.0).to_u64()
+    let mono = v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(12.5, ui.FACE_MONO) })
+    let pane = v.style(ui.Style { bg: .Some(t.surface), clip_children: true })
+    v.col("log", ui.Box { h: .Fill, style: pane }) { mut v =>
+        let rows = page.to_i64()
+        v.key(.PageUp, ui.Mods {}, .ScrollLog { rows: 0 - rows, page })
+        v.key(.PageDown, ui.Mods {}, .ScrollLog { rows, page })
+        v.key(.End, ui.Mods {}, .Follow)
+        v.row("bar", ui.Box { h: .Fixed { pt: 52.0 }, align: .Center, gap: 10.0, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            if s.open is .Some(o) {
+                cell(mut v, "title", "${o.ns} / ${o.name}", .Fill, look.clip, look.title)
+                if !s.tail { v.button("follow", "Jump to latest", .Follow) }
+            } else {
+                v.text("title", "Logs", look.title)
+            }
+        }
+        v.row("note", ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            let live = s.error.is_empty() && s.note.is_empty() && !s.log.is_empty()
+            cell(mut v, "t", log_note(s), .Fill, look.clip, if live { look.good } else { look.muted })
+        }
+        let len = s.log.len()
+        let top = if s.tail { len.saturating_sub(page) } else { scrolled(s.log_top, 0, page, len) }
+        for i in top..std.num.min(top + page, len) {
+            v.row_ix(i - top, ui.Box { h: .Fixed { pt: LINE }, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                if s.log.get(i) is .Some(line) { cell(mut v, "l", line, .Fill, look.clip, mono) }
+            }
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move e =>
+        if e.kind is .Wheel { dy, .. } { .Send(.ScrollLog { rows: wheel_rows(dy, LINE), page }) } else { .Pass }
+    }
+}

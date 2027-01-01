@@ -1,0 +1,50 @@
+/// A stand-in for `kubectl` that makes up a small cluster, for trying Podview without one:
+/// `blood build podview.fake.main -o fake-kubectl.exe`, then set `PODVIEW_KUBECTL` to its path.
+/// `FAKE_KUBECTL_FAIL=1` makes it fail the way `kubectl` does when the cluster is unreachable.
+namespace podview.fake
+
+priv fn has(args: Vec<str>, want: str) -> bool {
+    for a in args { if a == want { return true } }
+    false
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if std.sys.Env.var("FAKE_KUBECTL_FAIL").is_some() && has(args, "get") {
+            std.sys.Stdio.eprintln("E0101 noise from a client library")
+            std.sys.Stdio.eprintln("Unable to connect to the server: dial tcp 10.0.0.1:6443: i/o timeout")
+            return 1
+        }
+        if has(args, "current-context") { return say("fake-cluster\n") }
+        if has(args, "pods") { return pods() }
+        if has(args, "logs") { return logs(args[args.len() - 1]) }
+    }
+    2
+}
+
+priv fn say(text: str) -> u8 needs { std.sys.Stdio } {
+    match try std.sys.Stdio.write_out(std.bytes.of_str(text)) { .Ok(_) => 0, .Err(_) => 1 }
+}
+
+priv fn pods() -> u8 needs { std.sys.Stdio } {
+    let t = ""
+    for i in 0..60 { t.push("shop          web-6f7c9d5b8-${i}   1/1   Running   0   ${i + 1}d\n") }
+    t.push("shop          cart-5d4f8b7c9-x2x7p     1/2   Running             1 (3h ago)   2d\n")
+    t.push("shop          pay-77d6c9f6d5-q9zkl     0/1   CrashLoopBackOff    12 (4m ago)  1h\n")
+    t.push("kube-system   coredns-7c65d6cfc9-abcde 1/1   Running             0            9d\n")
+    t.push("jobs          backup-28934-r4t5y       0/1   Completed           0            6h\n")
+    say(t)
+}
+
+priv fn logs(target: str) -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    let pod = target.replace("pod/", "")
+    if pod.starts_with("backup") { return say("[pod/${pod}/app] backup finished\n") }
+    let n: u64 = 0
+    while true {
+        if say("[pod/${pod}/app] \u{1b}[32mINFO\u{1b}[0m request ${n} served in ${n % 40}ms\n") != 0 { return 1 }
+        n += 1
+        if n > 300 { std.sys.Clock.sleep(std.time.millis(50)) }
+    }
+    0
+}
