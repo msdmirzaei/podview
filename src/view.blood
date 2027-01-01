@@ -6,7 +6,17 @@ pub enum Msg {
     ScrollPods { rows: i64, page: u64 }
     ScrollLog { rows: i64, page: u64 }
     Follow
+    /// The mouse went down on a log row, counted from the top of the pane.
+    SelectFrom { row: u64, page: u64 }
+    /// The mouse moved with the button held. Rows outside the pane scroll it.
+    SelectTo { row: i64, page: u64 }
+    SelectDone
+    Copy
 }
+
+/// Selected log lines, in the order the mouse met them. Lines are numbered from the first one the
+/// open pod sent, so a selection stays on its lines while others arrive or are dropped.
+pub struct Selection { anchor: u64, head: u64 }
 
 pub struct State {
     context: str = ""
@@ -23,6 +33,14 @@ pub struct State {
     log_top: u64 = 0
     tail: bool = true
     note: str = ""
+    /// Lines dropped from the front of `log`, so `log[0]` is line number `dropped`.
+    dropped: u64 = 0
+    sel: Option<Selection> = .None
+    dragging: bool = false
+    /// Text waiting for the main loop to put on the clipboard.
+    copy: Option<str> = .None
+    /// How the last copy of this selection went, or empty.
+    copy_note: str = ""
 }
 
 /// Lines kept for the open pod. Older ones are dropped.
@@ -49,16 +67,85 @@ pub fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             s.log_top = 0
             s.tail = true
             s.note = ""
+            s.dropped = 0
+            clear_selection(mut s)
         }
         .ScrollPods { rows, page } => s.pod_top = scrolled(s.pod_top, rows, page, s.pods.len())
         .ScrollLog { rows, page } => {
             let len = s.log.len()
-            let from = if s.tail { len.saturating_sub(page) } else { s.log_top }
-            s.log_top = scrolled(from, rows, page, len)
+            s.log_top = scrolled(first_line(s, page), rows, page, len)
             s.tail = s.log_top + page >= len
         }
-        .Follow => s.tail = true
+        .Follow => {
+            s.tail = true
+            clear_selection(mut s)
+        }
+        .SelectFrom { row, page } => {
+            let top = first_line(s, page)
+            clear_selection(mut s)
+            if top + row < s.log.len() {
+                let line = s.dropped + top + row
+                s.sel = .Some(Selection { anchor: line, head: line })
+                s.dragging = true
+                // Hold still, or new lines would slide under the pointer.
+                s.log_top = top
+                s.tail = false
+            }
+        }
+        .SelectTo { row, page } => {
+            let .Some(sel) = s.sel else { return }
+            let len = s.log.len()
+            let by: i64 = if row < 0 { -1 } else if row >= page.to_i64() { 1 } else { 0 }
+            s.log_top = scrolled(first_line(s, page), by, page, len)
+            s.tail = false
+            let at = s.log_top + std.num.min(std.num.max(row, 0).to_u64(), page - 1)
+            s.sel = .Some(Selection { anchor: sel.anchor, head: s.dropped + std.num.min(at, len.saturating_sub(1)) })
+        }
+        .SelectDone => s.dragging = false
+        .Copy => if selected(s).len() > 0 { s.copy = .Some(selected_text(s)) }
     }
+}
+
+priv fn clear_selection(mut s: State) {
+    s.sel = .None
+    s.dragging = false
+    s.copy_note = ""
+}
+
+/// Index of the first log line on screen.
+priv fn first_line(s: State, page: u64) -> u64 {
+    let len = s.log.len()
+    if s.tail { len.saturating_sub(page) } else { scrolled(s.log_top, 0, page, len) }
+}
+
+/// A run of lines in `log`, from `start` up to but not including `end`.
+pub struct Span { start: u64, end: u64 }
+
+pub fn Span.len(r: Span) -> u64 { r.end.saturating_sub(r.start) }
+
+/// The lines in `log` that are selected and still kept.
+pub fn selected(s: State) -> Span {
+    let .Some(sel) = s.sel else { return Span { start: 0, end: 0 } }
+    let end = (std.num.max(sel.anchor, sel.head) + 1).saturating_sub(s.dropped)
+    Span { start: std.num.min(sel.anchor, sel.head).saturating_sub(s.dropped), end: std.num.min(end, s.log.len()) }
+}
+
+/// The selected lines as shown, with the line endings Windows programs expect.
+pub fn selected_text(s: State) -> str {
+    let out = ""
+    let sel = selected(s)
+    for i in sel.start..sel.end {
+        if !out.is_empty() { out.push("\r\n") }
+        if s.log.get(i) is .Some(line) { out.push(line) }
+    }
+    out
+}
+
+priv fn count_lines(n: u64) -> str { if n == 1 { "1 line" } else { "${n} lines" } }
+
+/// Records whether the clipboard took the text.
+pub fn copied(mut s: State, ok: bool) {
+    s.copy_note = if ok { "Copied ${count_lines(selected(s).len())}." } else { "Couldn't copy: another program is using the clipboard. Try again." }
 }
 
 /// Takes in what a background thread found.
@@ -77,7 +164,9 @@ pub fn receive(mut s: State, move event: podview.worker.Event) {
             while s.log.len() > MAX_LOG {
                 let _ = s.log.pop_front()
                 s.log_top = s.log_top.saturating_sub(1)
+                s.dropped += 1
             }
+            if s.sel.is_some() && selected(s).len() == 0 { clear_selection(mut s) }
         }
         .LogEnded { gen, note } => if gen == s.gen { s.note = note }
     }
@@ -174,6 +263,9 @@ priv fn pod_cells(name: str, ns: str, ready: str, status: str, restarts: str, ag
 /// What the line above the log says about the open pod.
 pub fn log_note(s: State) -> str {
     let .Some(o) = s.open else { return "Click a pod to follow its logs." }
+    if !s.copy_note.is_empty() { return s.copy_note.clone() }
+    let n = selected(s).len()
+    if n > 0 { return "${count_lines(n)} selected. Press Ctrl+C to copy." }
     if !s.error.is_empty() { return "Can't refresh the pods, so this log may be behind." }
     let status = ""
     if o.context == s.context {
@@ -203,14 +295,29 @@ priv fn log_pane(s: State, height: f32, look: Look, t: ui.Theme, mut v: ui.View<
             }
         }
         v.row("note", ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
-            let live = s.error.is_empty() && s.note.is_empty() && !s.log.is_empty()
+            let live = s.error.is_empty() && s.note.is_empty() && !s.log.is_empty() && s.sel.is_none()
             cell(mut v, "t", log_note(s), .Fill, look.clip, if live { look.good } else { look.muted })
         }
-        let len = s.log.len()
-        let top = if s.tail { len.saturating_sub(page) } else { scrolled(s.log_top, 0, page, len) }
-        for i in top..std.num.min(top + page, len) {
-            v.row_ix(i - top, ui.Box { h: .Fixed { pt: LINE }, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
-                if s.log.get(i) is .Some(line) { cell(mut v, "l", line, .Fill, look.clip, mono) }
+        // Ctrl is `cmd` to the UI library on Windows.
+        if s.sel.is_some() { v.key(.Char { ch: 'c' }, ui.Mods { cmd: true }, .Copy) }
+        let top = first_line(s, page)
+        let sel = selected(s)
+        let picked = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(t.surface, t.accent, 0.3)) })
+        v.col("lines", ui.Box { h: .Fill }) { mut v =>
+            for i in top..std.num.min(top + page, s.log.len()) {
+                let style = if i >= sel.start && i < sel.end { picked } else { ui.StyleId.none() }
+                v.row_ix(i - top, ui.Box { h: .Fixed { pt: LINE }, pad: ui.Insets.xy(16.0, 0.0), style }) { mut v =>
+                    if s.log.get(i) is .Some(line) { cell(mut v, "l", line, .Fill, look.clip, mono) }
+                }
+            }
+        }
+        let dragging = s.dragging
+        v.on_input_masked(ui.InputMask.pointer()) { move e =>
+            match e.kind {
+                .Down { button: .Left, .. } => .Send(.SelectFrom { row: std.num.max(e.y / LINE, 0.0).to_u64(), page })
+                .Move => if dragging { .Send(.SelectTo { row: (e.y / LINE).floor().to_i64(), page }) } else { .Pass }
+                .Up { .. } | .Cancel => if dragging { .Send(.SelectDone) } else { .Pass }
+                _ => .Pass
             }
         }
     }

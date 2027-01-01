@@ -120,3 +120,70 @@ test "the log's status line follows the pod and the connection" {
     receive(mut s, .Pods { context: "c1", pods: [] })
     assert log_note(s) == "This pod no longer exists."
 }
+
+priv fn mouse(mut s: State, move inputs: Vec<ui.Input>) {
+    let w = ui.Scene.open<Msg>(4096, 1280.0, 760.0)
+    let sh = ui.FakeShell {}
+    for i in move inputs {
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        w.input_with(mut s, i, draw, { mut s, move m, move c => on(mut s, move m, mut c); move c })
+    }
+}
+
+priv fn logged(n: u64) -> State {
+    let s = sample(1)
+    send(mut s, .Open { ns: "shop", name: "web-0" })
+    let lines: Vec<str> = []
+    for i in 0..n { lines.push("line ${i}") }
+    receive(mut s, .Log { gen: 1, lines })
+    s
+}
+
+test "dragging over log lines selects them and Ctrl+C copies them in order" {
+    let s = logged(10)
+    // Upwards, from the fourth line to the second.
+    mouse(mut s, [.Down { x: 900.0, y: 84.0 + 3.5 * 18.0 }, .Move { x: 950.0, y: 84.0 + 1.5 * 18.0 }, .Up { x: 950.0, y: 84.0 + 1.5 * 18.0 }])
+    assert !s.dragging
+    assert log_note(s) == "3 lines selected. Press Ctrl+C to copy."
+    mouse(mut s, [.Move { x: 950.0, y: 84.0 + 8.5 * 18.0 }])
+    assert selected(s).len() == 3
+    mouse(mut s, [.Key { key: .Char { ch: 'c' }, mods: ui.Mods { cmd: true } }])
+    assert s.copy == .Some("line 1\r\nline 2\r\nline 3")
+    copied(mut s, true)
+    assert log_note(s) == "Copied 3 lines."
+}
+
+test "a selection holds the view and stays on its lines" {
+    let s = logged(100)
+    send(mut s, .SelectFrom { row: 2, page: 20 })
+    assert selected_text(s) == "line 82"
+    assert !s.tail
+    receive(mut s, .Log { gen: 1, lines: Vec.filled(MAX_LOG - 50, "new") })
+    assert s.dropped == 50
+    assert selected_text(s) == "line 82"
+    receive(mut s, .Log { gen: 1, lines: Vec.filled(100, "new") })
+    assert s.sel.is_none()
+}
+
+test "dragging past an edge scrolls and never leaves the log" {
+    let s = logged(30)
+    send(mut s, .SelectFrom { row: 0, page: 20 })
+    for _ in 0..50 { send(mut s, .SelectTo { row: -4, page: 20 }) }
+    assert selected(s).start == 0
+    for _ in 0..50 { send(mut s, .SelectTo { row: 99, page: 20 }) }
+    assert selected(s).end == 30
+    assert s.log_top == 10
+}
+
+test "empty space, another pod and jumping to the latest all clear the selection" {
+    let s = logged(3)
+    send(mut s, .SelectFrom { row: 1, page: 20 })
+    send(mut s, .SelectFrom { row: 9, page: 20 })
+    assert s.sel.is_none()
+    send(mut s, .SelectFrom { row: 1, page: 20 })
+    send(mut s, .Follow)
+    assert s.sel.is_none()
+    send(mut s, .SelectFrom { row: 1, page: 20 })
+    send(mut s, .Open { ns: "shop", name: "web-0" })
+    assert s.sel.is_none()
+}

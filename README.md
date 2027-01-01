@@ -18,12 +18,12 @@ is missing, the [Visual C++ runtime](https://aka.ms/vs/17/release/vc_redist.x64.
 The program isn't signed, so Windows may warn you the first time you open it.
 
 Click a pod to follow its logs. Scroll up to pause, and use End or "Jump to latest" to resume.
-The last 20,000 lines are kept.
+Drag over log lines to select them and press Ctrl+C to copy. The last 20,000 lines are kept.
 
 ## Known limits
 
 - Only Windows 11 has been tested.
-- Log text can't be selected or copied, and long lines are cut off at the window's edge.
+- Selecting takes whole lines. Long lines are cut off at the window's edge, but copy in full up to 2,000 bytes.
 - Persian and Arabic text is drawn reversed, which is a [Blood bug](https://github.com/anomalyco/blood/issues/2076).
 
 ## Build

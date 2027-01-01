@@ -1,7 +1,7 @@
 /// Podview: a small native window onto a Kubernetes cluster, driven entirely by `kubectl`.
 Package {
     name: "podview"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "src"
     entry: "podview.main"
     // A windowed app: without this, opening it from Explorer also opens an empty console.

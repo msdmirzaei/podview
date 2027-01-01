@@ -33,6 +33,11 @@ pub fn main() -> u8 {
                 news = true
             }
             if news { r.invalidate_all() }
+            if std.mem.take(mut state.copy) is .Some(text) {
+                let ok = ui.engine.host_clipboard_write(r.window_handle(ui.app.MAIN), text)
+                podview.view.copied(mut state, ok)
+                r.invalidate_all()
+            }
             if state.pending {
                 state.pending = false
                 if state.open is .Some(target) {
